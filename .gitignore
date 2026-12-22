@@ -1,0 +1,32 @@
+# Study guide / generated PDFs
+*.pdf
+LLM_Serving_Engine_Interview_Guide.pdf
+
+# Python bytecode & caches
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Virtual environments
+.venv/
+venv/
+env/
+
+# Local env & logs
+.env
+*.log
+*.tmp
+
+# IDE & OS files
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Local Hugging Face cache if created inside repo
+hf_cache/
