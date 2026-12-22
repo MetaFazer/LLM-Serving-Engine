@@ -82,3 +82,70 @@ class ServingEngine:
         self.peak_tokens_used: int = 0
         self.total_generated_tokens: int = 0
 
+    def reset_metrics(self) -> None:
+        """Clear accumulated telemetry between independent benchmark runs."""
+        self.completed_requests.clear()
+        self.completion_order.clear()
+        self.step_logs.clear()
+        self.peak_blocks_used = 0
+        self.peak_tokens_used = 0
+        self.total_generated_tokens = 0
+        self.scheduler.step_count = 0
+        self.scheduler.total_preemptions = 0
+
+    def add_request(
+        self,
+        prompt: str,
+        max_new_tokens: int,
+        temperature: float = 0.0,
+        top_k: Optional[int] = None,
+        request_id: Optional[str] = None,
+    ) -> Request:
+        """Tokenize and enqueue a new request for continuous-batching execution."""
+        prompt_ids = self.tokenizer.encode(prompt)
+        if not prompt_ids:
+            raise ValueError("Prompt must tokenize to at least one token.")
+        rid = request_id or f"req-{uuid.uuid4().hex[:8]}"
+        req = Request(
+            request_id=rid,
+            prompt_ids=prompt_ids,
+            max_new_tokens=max_new_tokens,
+            temperature=temperature,
+            top_k=top_k,
+            prompt_text=prompt,
+            arrival_time=time.perf_counter(),
+        )
+        self.scheduler.add_request(req)
+        return req
+
+    def has_pending(self) -> bool:
+        """Return True if any request is waiting or actively running."""
+        return self.scheduler.has_pending_requests()
+
+    def _record_pool_peaks(self) -> None:
+        stats = self.block_manager.get_stats()
+        self.peak_blocks_used = max(self.peak_blocks_used, int(stats["used_blocks"]))
+        self.peak_tokens_used = max(self.peak_tokens_used, int(stats["used_tokens"]))
+
+    def _finalize_token(
+        self,
+        req: Request,
+        token_id: int,
+        now: float,
+    ) -> tuple[str, str, bool]:
+        """Append a sampled token to ``req`` and check stop conditions."""
+        if req.first_token_time is None:
+            req.first_token_time = now
+        req.generated_ids.append(token_id)
+        self.total_generated_tokens += 1
+
+        is_finished = (
+            token_id == self.eos_token_id
+            or len(req.generated_ids) >= req.max_new_tokens
+        )
+        if is_finished:
+            req.finish_time = now
+
+        token_text = self.tokenizer.decode([token_id])
+        return (req.request_id, token_text, is_finished)
+
