@@ -7,6 +7,7 @@ from engine.baseline import (
     StaticBatchEngine,
 )
 from engine.config import EngineConfig, GPT2Config
+from engine.kv_cache import BlockManager, PagedKVContext
 from engine.model import GPT2Model, KVCache
 
 __all__ = [
@@ -14,6 +15,8 @@ __all__ = [
     "EngineConfig",
     "GPT2Model",
     "KVCache",
+    "BlockManager",
+    "PagedKVContext",
     "BaselineRequest",
     "RequestResult",
     "BaselineMetrics",
