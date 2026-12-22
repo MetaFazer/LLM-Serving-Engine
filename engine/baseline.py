@@ -352,3 +352,80 @@ class StaticBatchEngine:
             )
         return results, reserved_tokens, used_tokens
 
+    def generate_single(
+        self,
+        prompt: str,
+        max_new_tokens: int,
+        temperature: float = 0.0,
+        request_id: str = "req-0",
+    ) -> BaselineMetrics:
+        """Run a single request through the contiguous baseline."""
+        return self.generate_batch(
+            [
+                BaselineRequest(
+                    request_id=request_id,
+                    prompt=prompt,
+                    max_new_tokens=max_new_tokens,
+                    temperature=temperature,
+                )
+            ],
+            batch_size=1,
+        )
+
+    def generate_batch(
+        self,
+        requests: Sequence[BaselineRequest],
+        batch_size: int = 4,
+    ) -> BaselineMetrics:
+        """Process requests sequentially in fixed static batches of ``batch_size``."""
+        if batch_size <= 0:
+            raise ValueError(f"batch_size must be positive, got {batch_size}.")
+        if not requests:
+            return BaselineMetrics(kv_bytes_per_token=self.kv_bytes_per_token)
+
+        run_start = time.perf_counter()
+        all_results: list[RequestResult] = []
+        peak_reserved = 0
+        peak_used = 0
+        total_reserved = 0
+        total_used = 0
+
+        for start in range(0, len(requests), batch_size):
+            chunk = list(requests[start : start + batch_size])
+            batch_results, reserved_tok, used_tok = self._run_batch(chunk)
+            all_results.extend(batch_results)
+            peak_reserved = max(peak_reserved, reserved_tok)
+            peak_used = max(peak_used, used_tok)
+            total_reserved += reserved_tok
+            total_used += used_tok
+
+        total_time = time.perf_counter() - run_start
+        total_gen_tokens = sum(len(r.generated_ids) for r in all_results)
+        ttfts = [r.ttft_s for r in all_results]
+        latencies = [r.latency_s for r in all_results]
+        waste_pct = (
+            100.0 * (1.0 - total_used / total_reserved) if total_reserved > 0 else 0.0
+        )
+
+        return BaselineMetrics(
+            results=all_results,
+            total_time_s=total_time,
+            total_generated_tokens=total_gen_tokens,
+            throughput_tok_s=(
+                total_gen_tokens / total_time if total_time > 0 else 0.0
+            ),
+            mean_ttft_s=sum(ttfts) / len(ttfts),
+            mean_latency_s=sum(latencies) / len(latencies),
+            p95_latency_s=_percentile(latencies, 95.0),
+            kv_bytes_per_token=self.kv_bytes_per_token,
+            peak_kv_reserved_tokens=peak_reserved,
+            peak_kv_used_tokens=peak_used,
+            peak_kv_reserved_bytes=peak_reserved * self.kv_bytes_per_token,
+            peak_kv_used_bytes=peak_used * self.kv_bytes_per_token,
+            total_kv_reserved_tokens=total_reserved,
+            total_kv_used_tokens=total_used,
+            total_kv_reserved_bytes=total_reserved * self.kv_bytes_per_token,
+            total_kv_used_bytes=total_used * self.kv_bytes_per_token,
+            kv_memory_waste_pct=waste_pct,
+            total_wasted_decode_steps=sum(r.wasted_decode_steps for r in all_results),
+        )
