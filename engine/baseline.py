@@ -159,3 +159,196 @@ class StaticBatchEngine:
             for _ in range(cfg.n_layer)
         ]
 
+    def _run_batch(
+        self, batch: list[BaselineRequest]
+    ) -> tuple[list[RequestResult], int, int]:
+        """Execute one static batch without early eviction.
+
+        Returns ``(results, batch_reserved_tokens, batch_used_tokens)``.
+        """
+        bsz = len(batch)
+        prompt_token_lists = [
+            self.tokenizer.encode(req.prompt) for req in batch
+        ]
+        prompt_lens = [len(ids) for ids in prompt_token_lists]
+        max_prompt_len = max(prompt_lens)
+        max_batch_new_tokens = max(req.max_new_tokens for req in batch)
+
+        for req, p_len in zip(batch, prompt_lens):
+            if p_len == 0:
+                raise ValueError(f"Request {req.request_id!r} has an empty prompt.")
+            if p_len + req.max_new_tokens > self.max_seq_len:
+                raise ValueError(
+                    f"Request {req.request_id!r} needs {p_len + req.max_new_tokens} "
+                    f"tokens, exceeding max_seq_len={self.max_seq_len}."
+                )
+
+        batch_start = time.perf_counter()
+
+        # Pre-allocate full contiguous KV buffer for the entire batch.
+        kv_buffers = self._allocate_contiguous_kv(bsz)
+        reserved_tokens = bsz * self.max_seq_len
+
+        # Build left-padded prompt inputs so the last column holds each prompt's
+        # final token regardless of individual prompt length.
+        pad_lens = [max_prompt_len - p_len for p_len in prompt_lens]
+        input_ids = torch.full(
+            (bsz, max_prompt_len),
+            self.pad_token_id,
+            dtype=torch.long,
+            device=self.device,
+        )
+        attention_mask = torch.zeros(
+            (bsz, max_prompt_len),
+            dtype=torch.long,
+            device=self.device,
+        )
+        position_ids = torch.zeros(
+            (bsz, max_prompt_len),
+            dtype=torch.long,
+            device=self.device,
+        )
+        for i, (ids, p_len, pad_len) in enumerate(
+            zip(prompt_token_lists, prompt_lens, pad_lens)
+        ):
+            input_ids[i, pad_len:] = torch.tensor(
+                ids, dtype=torch.long, device=self.device
+            )
+            attention_mask[i, pad_len:] = 1
+            position_ids[i, pad_len:] = torch.arange(
+                p_len, dtype=torch.long, device=self.device
+            )
+
+        generated: list[list[int]] = [[] for _ in range(bsz)]
+        finished = [req.max_new_tokens == 0 for req in batch]
+        ttft_s = [0.0 for _ in range(bsz)]
+        finish_s = [0.0 for _ in range(bsz)]
+        wasted_decode_steps = [0 for _ in range(bsz)]
+
+        with torch.no_grad():
+            if max_batch_new_tokens > 0:
+                # --- Prefill ---
+                logits, present_kv = self.model(
+                    input_ids,
+                    past_kv=None,
+                    position_ids=position_ids,
+                    attention_mask=attention_mask,
+                    use_cache=True,
+                )
+                assert present_kv is not None
+                for layer_idx, (k_new, v_new) in enumerate(present_kv):
+                    kv_buffers[layer_idx][0][:, :, :max_prompt_len, :].copy_(k_new)
+                    kv_buffers[layer_idx][1][:, :, :max_prompt_len, :].copy_(v_new)
+
+                now = time.perf_counter()
+                last_logits = logits[:, -1, :]
+                next_tokens = torch.zeros(
+                    (bsz, 1), dtype=torch.long, device=self.device
+                )
+                for i, req in enumerate(batch):
+                    if finished[i]:
+                        next_tokens[i, 0] = self.pad_token_id
+                        finish_s[i] = now - batch_start
+                        continue
+                    tok = int(
+                        _sample_next_token(last_logits[i : i + 1], req.temperature).item()
+                    )
+                    generated[i].append(tok)
+                    ttft_s[i] = now - batch_start
+                    next_tokens[i, 0] = tok
+                    if tok == self.eos_token_id or len(generated[i]) >= req.max_new_tokens:
+                        finished[i] = True
+                        finish_s[i] = now - batch_start
+
+                # --- Decode (no early eviction!) ---
+                cur_pos = max_prompt_len
+                while not all(finished):
+                    # Count dummy decode steps executed for already-finished rows.
+                    for i in range(bsz):
+                        if finished[i]:
+                            wasted_decode_steps[i] += 1
+
+                    # Extend attention mask by one valid column for the step.
+                    step_mask_col = torch.ones(
+                        (bsz, 1), dtype=torch.long, device=self.device
+                    )
+                    attention_mask = torch.cat([attention_mask, step_mask_col], dim=1)
+
+                    step_offset = cur_pos - max_prompt_len
+                    step_pos_ids = torch.tensor(
+                        [
+                            [prompt_lens[i] + step_offset]
+                            for i in range(bsz)
+                        ],
+                        dtype=torch.long,
+                        device=self.device,
+                    )
+
+                    # Read only the filled prefix of the pre-allocated contiguous buffer.
+                    past_view = [
+                        (k_buf[:, :, :cur_pos, :], v_buf[:, :, :cur_pos, :])
+                        for k_buf, v_buf in kv_buffers
+                    ]
+                    logits, present_kv = self.model(
+                        next_tokens,
+                        past_kv=past_view,
+                        position_ids=step_pos_ids,
+                        attention_mask=attention_mask,
+                        use_cache=True,
+                    )
+                    assert present_kv is not None
+                    for layer_idx, (k_new, v_new) in enumerate(present_kv):
+                        kv_buffers[layer_idx][0][:, :, cur_pos : cur_pos + 1, :].copy_(
+                            k_new[:, :, -1:, :]
+                        )
+                        kv_buffers[layer_idx][1][:, :, cur_pos : cur_pos + 1, :].copy_(
+                            v_new[:, :, -1:, :]
+                        )
+
+                    cur_pos += 1
+                    now = time.perf_counter()
+                    last_logits = logits[:, -1, :]
+                    new_next_tokens = torch.full(
+                        (bsz, 1),
+                        self.pad_token_id,
+                        dtype=torch.long,
+                        device=self.device,
+                    )
+                    for i, req in enumerate(batch):
+                        if finished[i]:
+                            continue
+                        tok = int(
+                            _sample_next_token(
+                                last_logits[i : i + 1], req.temperature
+                            ).item()
+                        )
+                        generated[i].append(tok)
+                        new_next_tokens[i, 0] = tok
+                        if (
+                            tok == self.eos_token_id
+                            or len(generated[i]) >= req.max_new_tokens
+                        ):
+                            finished[i] = True
+                            finish_s[i] = now - batch_start
+                    next_tokens = new_next_tokens
+            else:
+                elapsed = time.perf_counter() - batch_start
+                finish_s = [elapsed for _ in range(bsz)]
+
+        results: list[RequestResult] = []
+        used_tokens = 0
+        for i, req in enumerate(batch):
+            used_tokens += len(prompt_token_lists[i]) + len(generated[i])
+            results.append(
+                RequestResult(
+                    request_id=req.request_id,
+                    prompt_ids=prompt_token_lists[i],
+                    generated_ids=generated[i],
+                    generated_text=self.tokenizer.decode(generated[i]),
+                    ttft_s=ttft_s[i],
+                    latency_s=finish_s[i],
+                    wasted_decode_steps=wasted_decode_steps[i],
+                )
+            )
+        return results, reserved_tokens, used_tokens
+
