@@ -203,3 +203,101 @@ def run_static_baseline(
     }
 
 
+def run_continuous_paged(
+    model: GPT2Model,
+    tokenizer,
+    workload: list[WorkloadItem],
+) -> dict[str, object]:
+    """Run all requests through ServingEngine with t=0 burst arrival times."""
+    print("\n[2/2] Running Continuous Batching + Paged KV Cache engine...", flush=True)
+    cfg = EngineConfig(
+        block_size=BLOCK_SIZE,
+        num_blocks=NUM_BLOCKS,
+        max_running_requests=BATCH_SIZE,
+        max_seq_len=MAX_SEQ_LEN,
+        device="cpu",
+        model_config=model.config,
+    )
+    engine = ServingEngine(model=model, tokenizer=tokenizer, config=cfg)
+    kv_bpt = engine.kv_bytes_per_token
+
+    t0 = time.perf_counter()
+    for item in workload:
+        req = engine.add_request(
+            prompt=item.prompt,
+            max_new_tokens=item.max_new_tokens,
+            temperature=0.0,
+            request_id=item.request_id,
+        )
+        req.arrival_time = t0
+
+    step = 0
+    while engine.has_pending():
+        engine.step()
+        step += 1
+        if step % 25 == 0 or not engine.has_pending():
+            m = engine.get_metrics()
+            print(
+                f"  Step {step:>3} | done={m['completed_requests']:>2}/{len(workload)} | "
+                f"running={m['running']} waiting={m['waiting']} | "
+                f"blocks={m['blocks_used']}/{m['blocks_total']} | "
+                f"elapsed={time.perf_counter() - t0:.2f}s",
+                flush=True,
+            )
+
+    total_time = time.perf_counter() - t0
+    completed = engine.completed_requests
+    assert engine.block_manager.get_stats()["used_blocks"] == 0, "Leaked KV blocks!"
+
+    ttfts = [r.ttft_s for r in completed if r.ttft_s is not None]
+    latencies = [r.latency_s for r in completed if r.latency_s is not None]
+    total_gen_tokens = sum(len(r.generated_ids) for r in completed)
+
+    # Exact per-request block reservation vs. valid tokens (apples-to-apples with baseline).
+    total_used_tokens = sum(r.total_seq_len for r in completed)
+    total_reserved_tokens = sum(
+        math.ceil(r.total_seq_len / BLOCK_SIZE) * BLOCK_SIZE for r in completed
+    )
+    waste_pct = 100.0 * (1.0 - total_used_tokens / total_reserved_tokens)
+
+    peak_reserved_tokens = engine.peak_blocks_used * BLOCK_SIZE
+    peak_used_tokens = engine.peak_tokens_used
+    peak_waste_pct = 100.0 * (1.0 - peak_used_tokens / peak_reserved_tokens)
+
+    return {
+        "name": "Continuous + Paged",
+        "total_time_s": total_time,
+        "total_generated_tokens": total_gen_tokens,
+        "throughput_tok_s": total_gen_tokens / total_time,
+        "mean_ttft_s": sum(ttfts) / len(ttfts),
+        "mean_latency_s": sum(latencies) / len(latencies),
+        "p95_latency_s": _percentile(latencies, 95.0),
+        "peak_kv_reserved_tokens": peak_reserved_tokens,
+        "peak_kv_used_tokens": peak_used_tokens,
+        "peak_kv_reserved_mb": (peak_reserved_tokens * kv_bpt) / BYTES_PER_MB,
+        "peak_kv_used_mb": (peak_used_tokens * kv_bpt) / BYTES_PER_MB,
+        "total_kv_reserved_tokens": total_reserved_tokens,
+        "total_kv_used_tokens": total_used_tokens,
+        "kv_waste_pct": waste_pct,
+        "peak_kv_waste_pct": peak_waste_pct,
+        "total_wasted_decode_steps": 0,
+        "total_preemptions": engine.scheduler.total_preemptions,
+        "total_steps": engine.scheduler.step_count,
+    }
+
+
+def _annotate_bars(ax, bars, fmt: str = "{:.2f}") -> None:
+    for bar in bars:
+        height = bar.get_height()
+        ax.annotate(
+            fmt.format(height),
+            xy=(bar.get_x() + bar.get_width() / 2.0, height),
+            xytext=(0, 4),
+            textcoords="offset points",
+            ha="center",
+            va="bottom",
+            fontsize=9,
+            fontweight="bold",
+        )
+
+
