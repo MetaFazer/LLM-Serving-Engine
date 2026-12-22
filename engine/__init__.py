@@ -9,6 +9,9 @@ from engine.baseline import (
 from engine.config import EngineConfig, GPT2Config
 from engine.kv_cache import BlockManager, PagedKVContext
 from engine.model import GPT2Model, KVCache
+from engine.request import Request, RequestStatus
+from engine.scheduler import Scheduler
+from engine.serving_engine import ServingEngine
 
 __all__ = [
     "GPT2Config",
@@ -17,6 +20,10 @@ __all__ = [
     "KVCache",
     "BlockManager",
     "PagedKVContext",
+    "Request",
+    "RequestStatus",
+    "Scheduler",
+    "ServingEngine",
     "BaselineRequest",
     "RequestResult",
     "BaselineMetrics",
