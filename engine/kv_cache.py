@@ -122,3 +122,71 @@ class BlockManager:
                     )
                 table.append(self.free_blocks.popleft())
 
+    def write_kv(
+        self,
+        request_id: str,
+        layer_idx: int,
+        k_new: Tensor,
+        v_new: Tensor,
+        start_pos: int,
+    ) -> None:
+        """Write newly computed K/V tensors into the request's physical blocks.
+
+        Args:
+            request_id: Active request identifier.
+            layer_idx: Transformer layer index in ``[0, num_layers)``.
+            k_new: Tensor of shape ``[1, num_heads, n_tokens, head_dim]``.
+            v_new: Tensor of shape ``[1, num_heads, n_tokens, head_dim]``.
+            start_pos: Logical sequence offset of the first token in ``k_new``.
+        """
+        if request_id not in self.block_tables:
+            raise KeyError(f"Request {request_id!r} is not allocated in BlockManager.")
+        if not (0 <= layer_idx < self.num_layers):
+            raise IndexError(
+                f"layer_idx {layer_idx} out of range [0, {self.num_layers})."
+            )
+        if k_new.ndim != 4 or v_new.ndim != 4 or k_new.size(0) != 1 or v_new.size(0) != 1:
+            raise ValueError(
+                f"Expected k_new and v_new with shape [1, num_heads, n_tokens, head_dim], "
+                f"got {tuple(k_new.shape)} and {tuple(v_new.shape)}."
+            )
+        if k_new.shape != v_new.shape:
+            raise ValueError(
+                f"k_new shape {tuple(k_new.shape)} != v_new shape {tuple(v_new.shape)}."
+            )
+
+        n_tokens = k_new.size(2)
+        if n_tokens == 0:
+            return
+
+        table = self.block_tables[request_id]
+        end_pos = start_pos + n_tokens
+        capacity = len(table) * self.block_size
+        if end_pos > capacity:
+            raise RuntimeError(
+                f"KV write overflow for request {request_id!r}: writing "
+                f"[{start_pos}, {end_pos}) exceeds allocated capacity {capacity}."
+            )
+
+        pos = start_pos
+        src_offset = 0
+        while pos < end_pos:
+            logical_block = pos // self.block_size
+            block_offset = pos % self.block_size
+            space_in_block = self.block_size - block_offset
+            chunk = min(space_in_block, end_pos - pos)
+
+            phys_block = table[logical_block]
+            self.k_pool[
+                phys_block, layer_idx, :, block_offset : block_offset + chunk, :
+            ].copy_(k_new[0, :, src_offset : src_offset + chunk, :])
+            self.v_pool[
+                phys_block, layer_idx, :, block_offset : block_offset + chunk, :
+            ].copy_(v_new[0, :, src_offset : src_offset + chunk, :])
+
+            pos += chunk
+            src_offset += chunk
+
+        if end_pos > self.token_counts[request_id]:
+            self.token_counts[request_id] = end_pos
+
