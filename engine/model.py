@@ -39,3 +39,162 @@ def gelu_new(x: Tensor) -> Tensor:
     )
 
 
+class CausalSelfAttention(nn.Module):
+    """Multi-head causal self-attention with optional explicit KV cache."""
+
+    def __init__(self, config: GPT2Config) -> None:
+        super().__init__()
+        self.n_head = config.n_head
+        self.n_embd = config.n_embd
+        self.head_dim = config.head_dim
+        self.scale = 1.0 / math.sqrt(self.head_dim)
+
+        # Combined Q, K, V projection matching GPT-2's fused c_attn layer.
+        self.c_attn = nn.Linear(config.n_embd, 3 * config.n_embd, bias=True)
+        self.c_proj = nn.Linear(config.n_embd, config.n_embd, bias=True)
+
+    def _split_heads(self, x: Tensor) -> Tensor:
+        """Reshape [B, T, n_embd] -> [B, n_head, T, head_dim]."""
+        bsz, seq_len, _ = x.shape
+        return x.view(bsz, seq_len, self.n_head, self.head_dim).transpose(1, 2)
+
+    def _merge_heads(self, x: Tensor) -> Tensor:
+        """Reshape [B, n_head, T, head_dim] -> [B, T, n_embd]."""
+        bsz, _, seq_len, _ = x.shape
+        return x.transpose(1, 2).contiguous().view(bsz, seq_len, self.n_embd)
+
+    @staticmethod
+    def _build_causal_mask(
+        q_len: int,
+        kv_len: int,
+        past_len: int,
+        device: torch.device,
+    ) -> Tensor:
+        """Return boolean causal mask of shape [1, 1, q_len, kv_len].
+
+        True marks positions that are ALLOWED to be attended to.
+        Query index ``i`` sits at sequence offset ``past_len + i`` and may
+        attend to keys at offsets ``0 .. past_len + i``.
+        """
+        q_pos = torch.arange(past_len, past_len + q_len, device=device).unsqueeze(1)
+        k_pos = torch.arange(0, kv_len, device=device).unsqueeze(0)
+        return (k_pos <= q_pos).unsqueeze(0).unsqueeze(0)
+
+    def _attend(
+        self,
+        q: Tensor,
+        k: Tensor,
+        v: Tensor,
+        past_len: int,
+        attention_mask: Optional[Tensor] = None,
+    ) -> Tensor:
+        """Compute explicit causal scaled dot-product attention.
+
+        ``q`` has shape ``[B, n_head, q_len, head_dim]`` and ``k, v`` have
+        shape ``[B, n_head, kv_len, head_dim]``.
+        """
+        q_len = q.size(2)
+        kv_len = k.size(2)
+        attn_scores = torch.matmul(q, k.transpose(-2, -1)) * self.scale
+
+        causal_allowed = self._build_causal_mask(q_len, kv_len, past_len, q.device)
+        mask_value = torch.finfo(attn_scores.dtype).min
+        attn_scores = attn_scores.masked_fill(~causal_allowed, mask_value)
+
+        if attention_mask is not None:
+            if attention_mask.shape != (q.size(0), kv_len):
+                raise ValueError(
+                    f"attention_mask shape {tuple(attention_mask.shape)} does not match "
+                    f"expected ({q.size(0)}, {kv_len})."
+                )
+            pad_allowed = attention_mask.to(dtype=torch.bool, device=q.device).view(
+                q.size(0), 1, 1, kv_len
+            )
+            attn_scores = attn_scores.masked_fill(~pad_allowed, mask_value)
+
+        # Compute softmax in fp32 for tighter parity, then cast back.
+        attn_weights = F.softmax(attn_scores.float(), dim=-1).to(attn_scores.dtype)
+        # Replace NaNs that can appear on fully-masked padding query rows.
+        if attention_mask is not None:
+            attn_weights = torch.nan_to_num(attn_weights, nan=0.0)
+
+        return torch.matmul(attn_weights, v)
+
+    def forward(
+        self,
+        x: Tensor,
+        past_kv: Optional[tuple[Tensor, Tensor]] = None,
+        attention_mask: Optional[Tensor] = None,
+        use_cache: bool = False,
+        paged_ctx: Optional[PagedKVContext] = None,
+        layer_idx: int = 0,
+    ) -> tuple[Tensor, Optional[tuple[Tensor, Tensor]]]:
+        """Compute causal multi-head self-attention.
+
+        Args:
+            x: Input hidden states of shape ``[batch, q_len, n_embd]``.
+            past_kv: Optional contiguous tuple ``(k_past, v_past)``, each of shape
+                ``[batch, n_head, past_len, head_dim]``.
+            attention_mask: Optional binary mask of shape ``[batch, kv_len]``
+                where ``1`` indicates a valid token and ``0`` indicates padding.
+                Here ``kv_len = past_len + q_len``.
+            use_cache: If True, return the updated ``(k, v)`` cache tuple.
+            paged_ctx: Optional ``PagedKVContext`` to read/write KV tensors via
+                ``BlockManager`` (mutually exclusive with ``past_kv``).
+            layer_idx: Layer index used when writing/gathering paged KV blocks.
+
+        Returns:
+            ``(output, present_kv)`` where ``output`` has shape
+            ``[batch, q_len, n_embd]``.
+        """
+        if past_kv is not None and paged_ctx is not None:
+            raise ValueError("past_kv and paged_ctx are mutually exclusive.")
+
+        bsz, q_len, _ = x.shape
+
+        qkv = self.c_attn(x)
+        q, k, v = qkv.split(self.n_embd, dim=-1)
+
+        q = self._split_heads(q)
+        k = self._split_heads(k)
+        v = self._split_heads(v)
+
+        if paged_ctx is not None:
+            if len(paged_ctx.request_ids) != bsz:
+                raise ValueError(
+                    f"paged_ctx has {len(paged_ctx.request_ids)} requests, "
+                    f"but input batch size is {bsz}."
+                )
+            bm = paged_ctx.block_manager
+            per_req_outs: list[Tensor] = []
+            for i in range(bsz):
+                req_id = paged_ctx.request_ids[i]
+                start_pos = paged_ctx.start_positions[i]
+                # Write new K/V tokens into scattered physical blocks.
+                bm.write_kv(req_id, layer_idx, k[i : i + 1], v[i : i + 1], start_pos)
+                # Gather scattered blocks into a temporary contiguous tensor.
+                # (Pure-PyTorch alternative to vLLM's custom CUDA PagedAttention.)
+                total_len = start_pos + q_len
+                k_req, v_req = bm.gather_kv(req_id, layer_idx, total_len)
+                per_req_outs.append(
+                    self._attend(q[i : i + 1], k_req, v_req, past_len=start_pos)
+                )
+            out = torch.cat(per_req_outs, dim=0)
+            out = self._merge_heads(out)
+            out = self.c_proj(out)
+            return out, None
+
+        past_len = 0
+        if past_kv is not None:
+            k_past, v_past = past_kv
+            past_len = k_past.size(2)
+            k = torch.cat([k_past, k], dim=2)
+            v = torch.cat([v_past, v], dim=2)
+
+        present_kv: Optional[tuple[Tensor, Tensor]] = (k, v) if use_cache else None
+        out = self._attend(q, k, v, past_len=past_len, attention_mask=attention_mask)
+        out = self._merge_heads(out)
+        out = self.c_proj(out)
+        return out, present_kv
+
+
