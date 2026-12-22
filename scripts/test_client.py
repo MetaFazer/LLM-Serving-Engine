@@ -74,3 +74,50 @@ async def stream_prompt(
     return "".join(collected)
 
 
+async def main() -> None:
+    parser = argparse.ArgumentParser(description="Concurrent SSE streaming test client")
+    parser.add_argument(
+        "--url",
+        default="http://127.0.0.1:8000",
+        help="Base URL of the FastAPI server (default: http://127.0.0.1:8000)",
+    )
+    args = parser.parse_args()
+    base_url = args.url.rstrip("/")
+
+    async with httpx.AsyncClient() as client:
+        health = (await client.get(f"{base_url}/health")).json()
+        print(f"Server health : {health}")
+
+        print(f"\nFiring {len(PROMPTS)} concurrent requests at {base_url}/generate/stream ...\n")
+        t0 = time.perf_counter()
+        completion_order: list[tuple[str, float, int]] = []
+
+        tasks = [
+            asyncio.create_task(
+                stream_prompt(
+                    client, base_url, label, prompt, max_new, t0, completion_order
+                )
+            )
+            for label, prompt, max_new in PROMPTS
+        ]
+        outputs = await asyncio.gather(*tasks)
+
+        print("\n=== Completion Order ===")
+        for rank, (label, elapsed, n_tok) in enumerate(completion_order, start=1):
+            print(f"  {rank}. {label:<11} | finished at {elapsed:6.2f}s | tokens={n_tok}")
+
+        print("\n=== Final Generated Continuations ===")
+        for (label, prompt, _), out in zip(PROMPTS, outputs):
+            print(f"  [{label}] {prompt!r} -> {out!r}")
+
+        metrics = (await client.get(f"{base_url}/metrics")).json()
+        print("\n=== Final /metrics Snapshot ===")
+        print(json.dumps(metrics, indent=2))
+        assert metrics["blocks_used"] == 0, (
+            f"Expected blocks_used == 0 after completion, got {metrics['blocks_used']}"
+        )
+        print("\nPASS: All 6 streams completed and blocks_used == 0.")
+
+
+if __name__ == "__main__":
+    asyncio.run(main())
