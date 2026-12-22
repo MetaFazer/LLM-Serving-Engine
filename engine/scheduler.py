@@ -94,3 +94,52 @@ class Scheduler:
         decode_reqs = [r for r in self.running if not r.needs_prefill]
         return prefill_reqs, decode_reqs
 
+    def _preempt_request(self, req: Request) -> None:
+        """Evict a running request temporarily and return it to front of ``waiting``."""
+        self.running.remove(req)
+        self.block_manager.free(req.request_id)
+        req.status = RequestStatus.WAITING
+        req.needs_prefill = True
+        req.kv_seq_len = 0
+        req.preemption_count += 1
+        self.total_preemptions += 1
+        # Place at front so it resumes ahead of newer arrivals once blocks free.
+        self.waiting.appendleft(req)
+
+    def reserve_decode_slots(
+        self, decode_reqs: list[Request]
+    ) -> list[Request]:
+        """Ensure every active decode request has a physical KV slot for this step.
+
+        Preempts the newest decode request(s) if multiple requests hit a block
+        boundary simultaneously with insufficient free blocks.
+        """
+        active = list(decode_reqs)
+        i = 0
+        while i < len(active):
+            req = active[i]
+            while not self.block_manager.can_append_slot(req.kv_seq_len):
+                # Find a victim (prefer the newest decode request other than req).
+                if len(active) <= 1:
+                    raise RuntimeError(
+                        f"Out of KV cache blocks: single running request "
+                        f"{req.request_id!r} cannot grow past seq_len={req.kv_seq_len} "
+                        f"(pool capacity={self.block_manager.num_blocks * self.block_manager.block_size})."
+                    )
+                victim = active.pop()
+                if victim is req:
+                    # Fallback if req happened to be last: preempt previous item.
+                    active.append(victim)
+                    victim = active.pop(len(active) - 2)
+                self._preempt_request(victim)
+                if victim in active[:i]:
+                    i -= 1
+
+            self.block_manager.append_slot(req.request_id, req.kv_seq_len)
+            req.peak_blocks_held = max(
+                req.peak_blocks_held,
+                len(self.block_manager.get_block_table(req.request_id)),
+            )
+            i += 1
+        return active
+
