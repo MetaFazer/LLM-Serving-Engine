@@ -198,3 +198,47 @@ class CausalSelfAttention(nn.Module):
         return out, present_kv
 
 
+class MLP(nn.Module):
+    """Position-wise feed-forward network used in GPT-2."""
+
+    def __init__(self, config: GPT2Config) -> None:
+        super().__init__()
+        self.c_fc = nn.Linear(config.n_embd, config.mlp_hidden_dim, bias=True)
+        self.c_proj = nn.Linear(config.mlp_hidden_dim, config.n_embd, bias=True)
+
+    def forward(self, x: Tensor) -> Tensor:
+        return self.c_proj(gelu_new(self.c_fc(x)))
+
+
+class TransformerBlock(nn.Module):
+    """Pre-LayerNorm GPT-2 Transformer decoder block."""
+
+    def __init__(self, config: GPT2Config) -> None:
+        super().__init__()
+        self.ln_1 = nn.LayerNorm(config.n_embd, eps=config.layer_norm_eps)
+        self.attn = CausalSelfAttention(config)
+        self.ln_2 = nn.LayerNorm(config.n_embd, eps=config.layer_norm_eps)
+        self.mlp = MLP(config)
+
+    def forward(
+        self,
+        x: Tensor,
+        past_kv: Optional[tuple[Tensor, Tensor]] = None,
+        attention_mask: Optional[Tensor] = None,
+        use_cache: bool = False,
+        paged_ctx: Optional[PagedKVContext] = None,
+        layer_idx: int = 0,
+    ) -> tuple[Tensor, Optional[tuple[Tensor, Tensor]]]:
+        attn_out, present_kv = self.attn(
+            self.ln_1(x),
+            past_kv=past_kv,
+            attention_mask=attention_mask,
+            use_cache=use_cache,
+            paged_ctx=paged_ctx,
+            layer_idx=layer_idx,
+        )
+        x = x + attn_out
+        x = x + self.mlp(self.ln_2(x))
+        return x, present_kv
+
+
