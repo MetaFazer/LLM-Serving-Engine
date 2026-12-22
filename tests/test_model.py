@@ -165,3 +165,65 @@ def test_forward_logits_parity_with_kv_cache(models_and_tokenizer, prompt: str) 
             next_token = custom_logits[:, -1, :].argmax(dim=-1, keepdim=True)
 
 
+@pytest.mark.parametrize("prompt", PROMPTS)
+def test_greedy_token_parity_no_cache_and_with_cache(
+    models_and_tokenizer, prompt: str
+) -> None:
+    custom_model, hf_model, _, tokenizer = models_and_tokenizer
+    input_ids = tokenizer(prompt, return_tensors="pt")["input_ids"]
+
+    with torch.no_grad():
+        hf_generated = hf_model.generate(
+            input_ids,
+            max_new_tokens=MAX_NEW_TOKENS,
+            do_sample=False,
+            pad_token_id=tokenizer.eos_token_id,
+        )[0].tolist()
+
+    custom_no_cache = _greedy_generate_no_cache(custom_model, input_ids, MAX_NEW_TOKENS)
+    custom_with_cache = _greedy_generate_with_cache(custom_model, input_ids, MAX_NEW_TOKENS)
+
+    assert custom_no_cache == hf_generated, (
+        f"No-cache mismatch:\ncustom={custom_no_cache}\nhf    ={hf_generated}"
+    )
+    assert custom_with_cache == hf_generated, (
+        f"KV-cache mismatch:\ncustom={custom_with_cache}\nhf    ={hf_generated}"
+    )
+
+
+def test_batched_padded_forward_matches_unpadded(models_and_tokenizer) -> None:
+    """Verify right-padded batch with explicit attention_mask & position_ids."""
+    custom_model, _, _, tokenizer = models_and_tokenizer
+    pad_id = tokenizer.eos_token_id
+
+    seqs = [tokenizer(p)["input_ids"] for p in PROMPTS[:2]]
+    max_len = max(len(s) for s in seqs)
+
+    padded_ids = []
+    masks = []
+    positions = []
+    for s in seqs:
+        pad_len = max_len - len(s)
+        padded_ids.append(s + [pad_id] * pad_len)
+        masks.append([1] * len(s) + [0] * pad_len)
+        positions.append(list(range(max_len)))
+
+    input_ids = torch.tensor(padded_ids, dtype=torch.long)
+    attention_mask = torch.tensor(masks, dtype=torch.long)
+    position_ids = torch.tensor(positions, dtype=torch.long)
+
+    with torch.no_grad():
+        batched_logits, _ = custom_model(
+            input_ids,
+            position_ids=position_ids,
+            attention_mask=attention_mask,
+            use_cache=False,
+        )
+        for i, s in enumerate(seqs):
+            single_ids = torch.tensor([s], dtype=torch.long)
+            single_logits, _ = custom_model(single_ids, use_cache=False)
+            assert torch.allclose(
+                batched_logits[i, : len(s), :],
+                single_logits[0],
+                atol=LOGIT_ATOL,
+            )
