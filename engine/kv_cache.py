@@ -190,3 +190,98 @@ class BlockManager:
         if end_pos > self.token_counts[request_id]:
             self.token_counts[request_id] = end_pos
 
+    def gather_kv(
+        self,
+        request_id: str,
+        layer_idx: int,
+        seq_len: int,
+    ) -> tuple[Tensor, Tensor]:
+        """Gather scattered physical KV blocks into contiguous tensors.
+
+        Returns ``(k, v)`` each of shape ``[1, num_heads, seq_len, head_dim]``.
+        This explicit gather is the pure-PyTorch alternative to vLLM's custom
+        CUDA PagedAttention kernel.
+        """
+        if request_id not in self.block_tables:
+            raise KeyError(f"Request {request_id!r} is not allocated in BlockManager.")
+        if not (0 <= layer_idx < self.num_layers):
+            raise IndexError(
+                f"layer_idx {layer_idx} out of range [0, {self.num_layers})."
+            )
+        if seq_len < 0:
+            raise ValueError(f"seq_len must be non-negative, got {seq_len}.")
+
+        table = self.block_tables[request_id]
+        capacity = len(table) * self.block_size
+        if seq_len > capacity:
+            raise RuntimeError(
+                f"gather_kv overflow for request {request_id!r}: requested "
+                f"seq_len={seq_len} exceeds allocated capacity {capacity}."
+            )
+
+        out_shape = (1, self.num_heads, seq_len, self.head_dim)
+        k_out = torch.empty(out_shape, dtype=self.dtype, device=self.device)
+        v_out = torch.empty(out_shape, dtype=self.dtype, device=self.device)
+
+        dst_offset = 0
+        logical_block = 0
+        while dst_offset < seq_len:
+            chunk = min(self.block_size, seq_len - dst_offset)
+            phys_block = table[logical_block]
+            k_out[0, :, dst_offset : dst_offset + chunk, :].copy_(
+                self.k_pool[phys_block, layer_idx, :, :chunk, :]
+            )
+            v_out[0, :, dst_offset : dst_offset + chunk, :].copy_(
+                self.v_pool[phys_block, layer_idx, :, :chunk, :]
+            )
+            dst_offset += chunk
+            logical_block += 1
+
+        return k_out, v_out
+
+    def free(self, request_id: str) -> None:
+        """Immediately release all physical blocks owned by ``request_id``."""
+        table = self.block_tables.pop(request_id, None)
+        self.token_counts.pop(request_id, None)
+        if table is None:
+            raise KeyError(f"Request {request_id!r} is not allocated in BlockManager.")
+        self.free_blocks.extend(table)
+
+    def get_block_table(self, request_id: str) -> list[int]:
+        """Return a copy of the request's physical block table."""
+        if request_id not in self.block_tables:
+            raise KeyError(f"Request {request_id!r} is not allocated in BlockManager.")
+        return list(self.block_tables[request_id])
+
+    def get_stats(self) -> dict[str, int | float]:
+        """Return live pool utilization and internal fragmentation statistics."""
+        free_count = len(self.free_blocks)
+        used_count = self.num_blocks - free_count
+        total_capacity = self.num_blocks * self.block_size
+        reserved_tokens = used_count * self.block_size
+        used_tokens = sum(self.token_counts.values())
+        internal_waste = reserved_tokens - used_tokens
+        utilization_pct = 100.0 * used_count / self.num_blocks
+        fragmentation_pct = (
+            100.0 * (internal_waste / reserved_tokens) if reserved_tokens > 0 else 0.0
+        )
+        pool_bytes = (
+            self.k_pool.numel() + self.v_pool.numel()
+        ) * self.k_pool.element_size()
+
+        return {
+            "used_blocks": used_count,
+            "free_blocks": free_count,
+            "total_blocks": self.num_blocks,
+            "block_size": self.block_size,
+            "total_capacity_tokens": total_capacity,
+            "reserved_tokens": reserved_tokens,
+            "used_tokens": used_tokens,
+            "internal_waste_tokens": internal_waste,
+            "utilization_pct": utilization_pct,
+            "fragmentation_waste_pct": fragmentation_pct,
+            "pool_bytes": pool_bytes,
+            "active_requests": len(self.block_tables),
+        }
+
+
