@@ -165,3 +165,103 @@ class EngineService:
                 sub.out_queue.put_nowait({"error": str(exc), "finished": True})
                 self._queues.pop(sub.request_id, None)
 
+    async def _background_loop(self) -> None:
+        """Drive ``ServingEngine.step()`` whenever requests are pending."""
+        assert self.engine is not None
+        while True:
+            self._drain_inbox()
+            if not self.engine.has_pending():
+                self._latest_metrics = self.engine.get_metrics()
+                self._wake_event.clear()
+                # Re-check inbox before sleeping to avoid missed wakeups.
+                if not self._inbox.empty():
+                    continue
+                await self._wake_event.wait()
+                continue
+
+            # Update metrics right after draining inbox so waiting/running are fresh.
+            self._latest_metrics = self.engine.get_metrics()
+
+            try:
+                # Offload synchronous PyTorch compute so the asyncio loop stays responsive.
+                outputs = await asyncio.to_thread(self.engine.step)
+            except Exception as exc:
+                logger.exception("Error during ServingEngine.step()")
+                for rid, q in list(self._queues.items()):
+                    await q.put({"error": str(exc), "finished": True})
+                    self._queues.pop(rid, None)
+                self._latest_metrics = self.engine.get_metrics()
+                continue
+
+            self._latest_metrics = self.engine.get_metrics()
+            for req_id, token_text, is_finished in outputs:
+                q = self._queues.get(req_id)
+                if q is not None:
+                    await q.put({"token": token_text, "finished": is_finished})
+                if is_finished:
+                    self._queues.pop(req_id, None)
+
+            # Yield control so SSE writers flush chunks and new requests can enqueue.
+            await asyncio.sleep(0)
+
+
+service = EngineService()
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
+    await service.start()
+    try:
+        yield
+    finally:
+        await service.stop()
+
+
+app = FastAPI(
+    title="LLM Serving Engine",
+    description="Continuous-batching, paged-KV GPT-2 small serving engine with SSE streaming.",
+    version="1.0.0",
+    lifespan=lifespan,
+)
+
+
+@app.get("/health")
+async def health() -> dict[str, str]:
+    """Liveness check endpoint."""
+    return {
+        "status": "ok" if service.engine is not None else "initializing",
+        "model": service.config.model_name,
+        "device": service.config.device,
+    }
+
+
+@app.get("/metrics")
+async def metrics() -> dict[str, int | float]:
+    """Live scheduler and paged KV cache pool telemetry."""
+    return service.get_metrics()
+
+
+@app.post("/generate/stream")
+async def generate_stream(request: GenerateRequest) -> StreamingResponse:
+    """Enqueue a prompt and stream generated tokens over Server-Sent Events."""
+    request_id, out_queue = await service.submit(request)
+
+    async def event_generator() -> AsyncIterator[str]:
+        try:
+            while True:
+                event = await out_queue.get()
+                yield f"data: {json.dumps(event)}\n\n"
+                if event.get("finished", False):
+                    break
+        finally:
+            service.unregister(request_id)
+
+    return StreamingResponse(
+        event_generator(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+        },
+    )
