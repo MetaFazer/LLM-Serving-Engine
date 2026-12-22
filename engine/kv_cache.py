@@ -285,3 +285,23 @@ class BlockManager:
         }
 
 
+@dataclass
+class PagedKVContext:
+    """Per-forward-pass metadata routing attention through ``BlockManager``.
+
+    Attributes:
+        block_manager: Shared physical KV block pool.
+        request_ids: Request ID for each row in ``input_ids`` (length == batch).
+        start_positions: Logical KV write offset for each row in ``input_ids``.
+    """
+
+    block_manager: BlockManager
+    request_ids: list[str]
+    start_positions: list[int]
+
+    def __post_init__(self) -> None:
+        if len(self.request_ids) != len(self.start_positions):
+            raise ValueError(
+                f"request_ids length ({len(self.request_ids)}) must match "
+                f"start_positions length ({len(self.start_positions)})."
+            )
