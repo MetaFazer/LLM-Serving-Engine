@@ -143,3 +143,30 @@ class Scheduler:
             i += 1
         return active
 
+    def evict_finished(self, finished_reqs: list[Request]) -> None:
+        """Immediately remove finished requests and release all their KV blocks."""
+        for req in finished_reqs:
+            if req in self.running:
+                self.running.remove(req)
+            if req.request_id in self.block_manager.block_tables:
+                req.peak_blocks_held = max(
+                    req.peak_blocks_held,
+                    len(self.block_manager.get_block_table(req.request_id)),
+                )
+                self.block_manager.free(req.request_id)
+            req.status = RequestStatus.FINISHED
+
+    def log_step(self, finished_ids: list[str]) -> str:
+        """Format and emit structured per-step scheduling telemetry."""
+        self.step_count += 1
+        stats = self.block_manager.get_stats()
+        msg = (
+            f"[Step {self.step_count}] "
+            f"running={len(self.running)} | "
+            f"waiting={len(self.waiting)} | "
+            f"blocks={stats['used_blocks']}/{stats['total_blocks']} "
+            f"({stats['utilization_pct']:.1f}%) | "
+            f"finished={finished_ids}"
+        )
+        logger.info(msg)
+        return msg
