@@ -117,3 +117,89 @@ def build_synthetic_workload(
     return items
 
 
+def run_static_baseline(
+    model: GPT2Model,
+    tokenizer,
+    workload: list[WorkloadItem],
+) -> dict[str, object]:
+    """Run all requests through StaticBatchEngine with t=0 burst arrival times."""
+    print("\n[1/2] Running Static Batching + Contiguous KV Cache baseline...", flush=True)
+    engine = StaticBatchEngine(
+        model=model,
+        tokenizer=tokenizer,
+        max_seq_len=MAX_SEQ_LEN,
+        device="cpu",
+    )
+
+    kv_bpt = engine.kv_bytes_per_token
+    all_ttfts: list[float] = []
+    all_latencies: list[float] = []
+    total_gen_tokens = 0
+    total_reserved_tokens = 0
+    total_used_tokens = 0
+    peak_reserved_tokens = 0
+    peak_used_tokens = 0
+    total_wasted_decode_steps = 0
+
+    t0 = time.perf_counter()
+    for start in range(0, len(workload), BATCH_SIZE):
+        chunk = workload[start : start + BATCH_SIZE]
+        batch_reqs = [
+            BaselineRequest(
+                request_id=item.request_id,
+                prompt=item.prompt,
+                max_new_tokens=item.max_new_tokens,
+                temperature=0.0,
+            )
+            for item in chunk
+        ]
+        batch_offset = time.perf_counter() - t0
+        m = engine.generate_batch(batch_reqs, batch_size=len(chunk))
+
+        for r in m.results:
+            all_ttfts.append(batch_offset + r.ttft_s)
+            all_latencies.append(batch_offset + r.latency_s)
+
+        total_gen_tokens += m.total_generated_tokens
+        total_reserved_tokens += m.total_kv_reserved_tokens
+        total_used_tokens += m.total_kv_used_tokens
+        peak_reserved_tokens = max(peak_reserved_tokens, m.peak_kv_reserved_tokens)
+        peak_used_tokens = max(peak_used_tokens, m.peak_kv_used_tokens)
+        total_wasted_decode_steps += m.total_wasted_decode_steps
+
+        batch_idx = start // BATCH_SIZE + 1
+        num_batches = math.ceil(len(workload) / BATCH_SIZE)
+        print(
+            f"  Batch {batch_idx}/{num_batches} done | "
+            f"gen={m.total_generated_tokens} tok | "
+            f"wasted_steps={m.total_wasted_decode_steps} | "
+            f"elapsed={time.perf_counter() - t0:.2f}s",
+            flush=True,
+        )
+
+    total_time = time.perf_counter() - t0
+    waste_pct = 100.0 * (1.0 - total_used_tokens / total_reserved_tokens)
+    peak_waste_pct = 100.0 * (1.0 - peak_used_tokens / peak_reserved_tokens)
+
+    return {
+        "name": "Static + Contiguous",
+        "total_time_s": total_time,
+        "total_generated_tokens": total_gen_tokens,
+        "throughput_tok_s": total_gen_tokens / total_time,
+        "mean_ttft_s": sum(all_ttfts) / len(all_ttfts),
+        "mean_latency_s": sum(all_latencies) / len(all_latencies),
+        "p95_latency_s": _percentile(all_latencies, 95.0),
+        "peak_kv_reserved_tokens": peak_reserved_tokens,
+        "peak_kv_used_tokens": peak_used_tokens,
+        "peak_kv_reserved_mb": (peak_reserved_tokens * kv_bpt) / BYTES_PER_MB,
+        "peak_kv_used_mb": (peak_used_tokens * kv_bpt) / BYTES_PER_MB,
+        "total_kv_reserved_tokens": total_reserved_tokens,
+        "total_kv_used_tokens": total_used_tokens,
+        "kv_waste_pct": waste_pct,
+        "peak_kv_waste_pct": peak_waste_pct,
+        "total_wasted_decode_steps": total_wasted_decode_steps,
+        "total_preemptions": 0,
+        "total_steps": None,
+    }
+
+
