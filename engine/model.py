@@ -242,3 +242,138 @@ class TransformerBlock(nn.Module):
         return x, present_kv
 
 
+class GPT2Model(nn.Module):
+    """Custom PyTorch GPT-2 causal language model.
+
+    Supports three modes:
+      1. Standard full-sequence forward pass (``past_kv=None``, ``use_cache=False``).
+      2. Incremental forward pass with explicit contiguous ``past_kv``,
+         ``position_ids``, and ``attention_mask``.
+      3. Paged KV forward pass routed through a ``PagedKVContext`` backed by
+         ``BlockManager`` (supports both prefill and batched decode).
+    """
+
+    def __init__(self, config: Optional[GPT2Config] = None) -> None:
+        super().__init__()
+        self.config = config or GPT2Config()
+
+        self.wte = nn.Embedding(self.config.vocab_size, self.config.n_embd)
+        self.wpe = nn.Embedding(
+            self.config.max_position_embeddings, self.config.n_embd
+        )
+        self.blocks = nn.ModuleList(
+            [TransformerBlock(self.config) for _ in range(self.config.n_layer)]
+        )
+        self.ln_f = nn.LayerNorm(
+            self.config.n_embd, eps=self.config.layer_norm_eps
+        )
+        self.lm_head = nn.Linear(
+            self.config.n_embd, self.config.vocab_size, bias=False
+        )
+        # Weight tying between token embeddings and LM output projection.
+        self.lm_head.weight = self.wte.weight
+
+    def forward(
+        self,
+        input_ids: Tensor,
+        past_kv: Optional[KVCache] = None,
+        position_ids: Optional[Tensor] = None,
+        attention_mask: Optional[Tensor] = None,
+        use_cache: bool = False,
+        paged_ctx: Optional[PagedKVContext] = None,
+    ) -> tuple[Tensor, Optional[KVCache]]:
+        """Run a forward pass through GPT-2.
+
+        Args:
+            input_ids: Token IDs of shape ``[batch, seq_len]``.
+            past_kv: Optional list of length ``n_layer`` holding ``(k, v)`` tensors
+                of shape ``[batch, n_head, past_len, head_dim]``.
+            position_ids: Optional position indices of shape ``[batch, seq_len]``.
+                Defaults to ``[past_len .. past_len + seq_len - 1]``.
+            attention_mask: Optional binary mask of shape ``[batch, past_len + seq_len]``
+                where ``1`` marks valid tokens and ``0`` marks padding.
+            use_cache: Whether to return the updated contiguous KV cache.
+            paged_ctx: Optional ``PagedKVContext`` for paged KV reads/writes.
+
+        Returns:
+            ``(logits, present_kv)`` where ``logits`` has shape
+            ``[batch, seq_len, vocab_size]``.
+        """
+        if input_ids.ndim != 2:
+            raise ValueError(
+                f"Expected input_ids with 2 dims [batch, seq_len], got {input_ids.ndim}."
+            )
+        if past_kv is not None and paged_ctx is not None:
+            raise ValueError("past_kv and paged_ctx are mutually exclusive.")
+
+        bsz, seq_len = input_ids.shape
+        if paged_ctx is not None:
+            if len(paged_ctx.request_ids) != bsz:
+                raise ValueError(
+                    f"paged_ctx has {len(paged_ctx.request_ids)} requests, "
+                    f"but input_ids batch size is {bsz}."
+                )
+            if position_ids is None:
+                position_ids = torch.tensor(
+                    [
+                        list(range(sp, sp + seq_len))
+                        for sp in paged_ctx.start_positions
+                    ],
+                    dtype=torch.long,
+                    device=input_ids.device,
+                )
+            use_cache = False
+        elif past_kv is not None:
+            if len(past_kv) != self.config.n_layer:
+                raise ValueError(
+                    f"past_kv must have {self.config.n_layer} layers, got {len(past_kv)}."
+                )
+            past_len = past_kv[0][0].size(2)
+            if position_ids is None:
+                pos = torch.arange(
+                    past_len,
+                    past_len + seq_len,
+                    dtype=torch.long,
+                    device=input_ids.device,
+                )
+                position_ids = pos.unsqueeze(0).expand(bsz, -1)
+        else:
+            if position_ids is None:
+                pos = torch.arange(
+                    0, seq_len, dtype=torch.long, device=input_ids.device
+                )
+                position_ids = pos.unsqueeze(0).expand(bsz, -1)
+
+        if position_ids.shape != (bsz, seq_len):
+            raise ValueError(
+                f"position_ids shape {tuple(position_ids.shape)} does not match "
+                f"input_ids shape ({bsz}, {seq_len})."
+            )
+
+        if (position_ids >= self.config.max_position_embeddings).any():
+            max_pos = int(position_ids.max().item())
+            raise ValueError(
+                f"Position index {max_pos} exceeds max_position_embeddings "
+                f"({self.config.max_position_embeddings})."
+            )
+
+        hidden_states = self.wte(input_ids) + self.wpe(position_ids)
+
+        present_kv: Optional[KVCache] = [] if use_cache else None
+        for layer_idx, block in enumerate(self.blocks):
+            layer_past = past_kv[layer_idx] if past_kv is not None else None
+            hidden_states, layer_present = block(
+                hidden_states,
+                past_kv=layer_past,
+                attention_mask=attention_mask,
+                use_cache=use_cache,
+                paged_ctx=paged_ctx,
+                layer_idx=layer_idx,
+            )
+            if present_kv is not None and layer_present is not None:
+                present_kv.append(layer_present)
+
+        hidden_states = self.ln_f(hidden_states)
+        logits = self.lm_head(hidden_states)
+        return logits, present_kv
+
