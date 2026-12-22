@@ -110,3 +110,52 @@ def _percentile(values: Sequence[float], pct: float) -> float:
     return ordered[lo] + (ordered[hi] - ordered[lo]) * frac
 
 
+class StaticBatchEngine:
+    """Naive static-batching engine backed by contiguous per-batch KV buffers."""
+
+    def __init__(
+        self,
+        model: GPT2Model,
+        tokenizer,
+        max_seq_len: int = 256,
+        device: Optional[str] = None,
+    ) -> None:
+        self.model = model
+        self.tokenizer = tokenizer
+        self.max_seq_len = max_seq_len
+        self.device = torch.device(
+            device if device is not None else next(model.parameters()).device
+        )
+        self.dtype = next(model.parameters()).dtype
+        self.pad_token_id = (
+            tokenizer.eos_token_id
+            if tokenizer.eos_token_id is not None
+            else model.config.pad_token_id
+        )
+        self.eos_token_id = (
+            tokenizer.eos_token_id
+            if tokenizer.eos_token_id is not None
+            else model.config.eos_token_id
+        )
+        self.kv_bytes_per_token = (
+            2
+            * model.config.n_layer
+            * model.config.n_head
+            * model.config.head_dim
+            * torch.empty((), dtype=self.dtype).element_size()
+        )
+
+    def _allocate_contiguous_kv(
+        self, batch_size: int
+    ) -> list[tuple[Tensor, Tensor]]:
+        """Pre-allocate a fixed ``max_seq_len`` contiguous KV buffer per layer."""
+        cfg = self.model.config
+        shape = (batch_size, cfg.n_head, self.max_seq_len, cfg.head_dim)
+        return [
+            (
+                torch.zeros(shape, dtype=self.dtype, device=self.device),
+                torch.zeros(shape, dtype=self.dtype, device=self.device),
+            )
+            for _ in range(cfg.n_layer)
+        ]
+
