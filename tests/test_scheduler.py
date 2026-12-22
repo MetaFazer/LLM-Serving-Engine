@@ -119,3 +119,37 @@ def test_continuous_batching_skewed_workload_parity_and_reuse(serving_env) -> No
         )
 
 
+def test_preemption_recompute_preserves_parity_and_frees_all_blocks(serving_env) -> None:
+    """Tight block pool triggers preemption during decode while keeping exact parity."""
+    custom_model, hf_model, tokenizer = serving_env
+    # Each prompt (~7-9 tokens) fits in 1 block of 16 tokens initially, so both
+    # admit together (2/4 blocks used). As both grow past 16 tokens and then 32
+    # tokens, both contend for the 5th block -> forces preemption & recompute.
+    cfg = EngineConfig(
+        block_size=16,
+        num_blocks=4,
+        max_running_requests=2,
+        device="cpu",
+        model_config=custom_model.config,
+    )
+    engine = ServingEngine(custom_model, tokenizer, config=cfg)
+    specs = [
+        ("p1", "Artificial intelligence systems rely heavily on", 30),
+        ("p2", "Virtual memory paging allows processes to", 30),
+    ]
+    for rid, prompt, max_new in specs:
+        engine.add_request(prompt=prompt, max_new_tokens=max_new, request_id=rid)
+
+    completed = engine.run_until_complete()
+    assert len(completed) == 2
+    assert engine.scheduler.total_preemptions >= 1
+
+    # All blocks must be returned to the free pool.
+    assert engine.block_manager.get_stats()["used_blocks"] == 0
+    assert engine.block_manager.get_stats()["free_blocks"] == 4
+
+    # Still 100% token-for-token identical to HF generate()!
+    by_id = {r.request_id: r for r in completed}
+    for rid, prompt, max_new in specs:
+        expected = _hf_greedy_generate(hf_model, tokenizer, prompt, max_new)
+        assert by_id[rid].all_token_ids == expected
