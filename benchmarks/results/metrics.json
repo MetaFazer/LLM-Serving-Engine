@@ -1,0 +1,288 @@
+{
+  "config": {
+    "seed": 42,
+    "num_requests": 32,
+    "batch_size": 8,
+    "max_seq_len": 256,
+    "block_size": 16,
+    "num_blocks": 256,
+    "device": "cpu",
+    "dtype": "float32",
+    "model": "gpt2",
+    "short_requests": 22,
+    "long_requests": 10,
+    "avg_prompt_tokens": 23.75,
+    "avg_max_new_tokens": 46.65625
+  },
+  "static_contiguous": {
+    "name": "Static + Contiguous",
+    "total_time_s": 107.28350660006981,
+    "total_generated_tokens": 1493,
+    "throughput_tok_s": 13.916398217347497,
+    "mean_ttft_s": 46.13179934999789,
+    "mean_latency_s": 54.873321884366305,
+    "p95_latency_s": 103.85736259503173,
+    "peak_kv_reserved_tokens": 2048,
+    "peak_kv_used_tokens": 670,
+    "peak_kv_reserved_mb": 144.0,
+    "peak_kv_used_mb": 47.109375,
+    "total_kv_reserved_tokens": 8192,
+    "total_kv_used_tokens": 2253,
+    "kv_waste_pct": 72.49755859375,
+    "peak_kv_waste_pct": 67.28515625,
+    "total_wasted_decode_steps": 2571,
+    "total_preemptions": 0,
+    "total_steps": null
+  },
+  "continuous_paged": {
+    "name": "Continuous + Paged",
+    "total_time_s": 48.16354099998716,
+    "total_generated_tokens": 1493,
+    "throughput_tok_s": 30.998551373130933,
+    "mean_ttft_s": 10.691874187450594,
+    "mean_latency_s": 20.736911171821703,
+    "p95_latency_s": 47.063453594985184,
+    "peak_kv_reserved_tokens": 800,
+    "peak_kv_used_tokens": 722,
+    "peak_kv_reserved_mb": 56.25,
+    "peak_kv_used_mb": 50.765625,
+    "total_kv_reserved_tokens": 2528,
+    "total_kv_used_tokens": 2253,
+    "kv_waste_pct": 10.878164556962023,
+    "peak_kv_waste_pct": 9.750000000000004,
+    "total_wasted_decode_steps": 0,
+    "total_preemptions": 0,
+    "total_steps": 235
+  },
+  "comparison": {
+    "throughput_speedup_x": 2.227483784884056,
+    "kv_waste_reduction_pp": 61.61939403678798,
+    "kv_waste_relative_reduction_pct": 84.9951298113095
+  },
+  "workload_summary": [
+    {
+      "request_id": "bench-00",
+      "prompt": "Modern large language model serving engines balance throughput and latency carefully. Virtual memory paging decouples logical token addresses from contiguous physical RAM. Continuous batching",
+      "prompt_len": 30,
+      "max_new_tokens": 18,
+      "is_long": false
+    },
+    {
+      "request_id": "bench-01",
+      "prompt": "Virtual memory paging decouples logical token addresses from contiguous physical RAM. Continuous batch",
+      "prompt_len": 17,
+      "max_new_tokens": 13,
+      "is_long": false
+    },
+    {
+      "request_id": "bench-02",
+      "prompt": "Continuous batching schedules requests at every decode iteration to eliminate stalls. In distributed systems engineering, tail latency often matters more than mean latency. PyTorch",
+      "prompt_len": 31,
+      "max_new_tokens": 114,
+      "is_long": true
+    },
+    {
+      "request_id": "bench-03",
+      "prompt": "In distributed systems engineering, tail latency often matters more than mean",
+      "prompt_len": 12,
+      "max_new_tokens": 11,
+      "is_long": false
+    },
+    {
+      "request_id": "bench-04",
+      "prompt": "PyTorch executes transformer attention across layers using cached",
+      "prompt_len": 10,
+      "max_new_tokens": 17,
+      "is_long": false
+    },
+    {
+      "request_id": "bench-05",
+      "prompt": "A well-designed benchmark isolates memory fragmentation from scheduling overhead. Operating systems reclaim freed page frames immediately for newly arriving processes. When",
+      "prompt_len": 26,
+      "max_new_tokens": 16,
+      "is_long": false
+    },
+    {
+      "request_id": "bench-06",
+      "prompt": "Operating systems reclaim freed page frames immediately for newly arriving processes. When short and long queries share a static batch, fast requests suffer head-of-line delay",
+      "prompt_len": 32,
+      "max_new_tokens": 23,
+      "is_long": false
+    },
+    {
+      "request_id": "bench-07",
+      "prompt": "When short and long queries share a static batch, fast requests suffer head-of-",
+      "prompt_len": 17,
+      "max_new_tokens": 18,
+      "is_long": false
+    },
+    {
+      "request_id": "bench-08",
+      "prompt": "Modern large language model serving engines balance throughput and latency carefully. Virtual memory paging decouples logical token addresses from contiguous physical RAM. Continuous batching schedules requests at every decode",
+      "prompt_len": 35,
+      "max_new_tokens": 128,
+      "is_long": true
+    },
+    {
+      "request_id": "bench-09",
+      "prompt": "Virtual memory paging decouples logical token addresses from contiguous physical RAM. Continuous batching schedules requests at every decode iteration to eliminate stalls. In distributed systems engineering, tail latency",
+      "prompt_len": 35,
+      "max_new_tokens": 23,
+      "is_long": false
+    },
+    {
+      "request_id": "bench-10",
+      "prompt": "Continuous batching schedules requests at every decode iteration to eliminate stalls. In distributed systems engineering, tail",
+      "prompt_len": 20,
+      "max_new_tokens": 16,
+      "is_long": false
+    },
+    {
+      "request_id": "bench-11",
+      "prompt": "In distributed systems engineering, tail latency often matters more than mean latency. PyTorch executes transformer attention across layers using cached key and value tensors. A well-designed benchmark isolates memory fragmentation from",
+      "prompt_len": 40,
+      "max_new_tokens": 86,
+      "is_long": true
+    },
+    {
+      "request_id": "bench-12",
+      "prompt": "PyTorch executes transformer attention across layers using cached key and",
+      "prompt_len": 12,
+      "max_new_tokens": 21,
+      "is_long": false
+    },
+    {
+      "request_id": "bench-13",
+      "prompt": "A well-designed benchmark isolates memory fragmentation from scheduling overhead. Operating systems reclaim freed page frames immediately for newly arriving processes. When short and long queries share a static batch, fast requests",
+      "prompt_len": 37,
+      "max_new_tokens": 18,
+      "is_long": false
+    },
+    {
+      "request_id": "bench-14",
+      "prompt": "Operating systems reclaim freed page frames immediately for newly arriving processes. When short and long queries share a static batch, fast requests suffer head-of-line delay. Modern large",
+      "prompt_len": 35,
+      "max_new_tokens": 24,
+      "is_long": false
+    },
+    {
+      "request_id": "bench-15",
+      "prompt": "When short and long queries share a static batch, fast requests suffer head-of-line delay. Modern large language model serving engines balance",
+      "prompt_len": 27,
+      "max_new_tokens": 22,
+      "is_long": false
+    },
+    {
+      "request_id": "bench-16",
+      "prompt": "Modern large language model serving engines balance throughput and latency carefully.",
+      "prompt_len": 12,
+      "max_new_tokens": 21,
+      "is_long": false
+    },
+    {
+      "request_id": "bench-17",
+      "prompt": "Virtual memory paging decouples logical token addresses from contiguous physical RAM. Continuous batching schedules requests at every decode iteration to eliminate stalls.",
+      "prompt_len": 28,
+      "max_new_tokens": 12,
+      "is_long": false
+    },
+    {
+      "request_id": "bench-18",
+      "prompt": "Continuous batching schedules requests at every decode iteration to",
+      "prompt_len": 11,
+      "max_new_tokens": 19,
+      "is_long": false
+    },
+    {
+      "request_id": "bench-19",
+      "prompt": "In distributed systems engineering, tail latency often matters more than mean",
+      "prompt_len": 12,
+      "max_new_tokens": 135,
+      "is_long": true
+    },
+    {
+      "request_id": "bench-20",
+      "prompt": "PyTorch executes transformer attention across layers using cached key and value",
+      "prompt_len": 13,
+      "max_new_tokens": 24,
+      "is_long": false
+    },
+    {
+      "request_id": "bench-21",
+      "prompt": "A well-designed benchmark isolates memory fragmentation from scheduling overhead. Operating systems reclaim freed page frames immediately for newly arriving processes. When short and long queries",
+      "prompt_len": 30,
+      "max_new_tokens": 90,
+      "is_long": true
+    },
+    {
+      "request_id": "bench-22",
+      "prompt": "Operating systems reclaim freed page frames immediately for newly arriving processes. When short and long queries share a static",
+      "prompt_len": 21,
+      "max_new_tokens": 18,
+      "is_long": false
+    },
+    {
+      "request_id": "bench-23",
+      "prompt": "When short and long queries share a static batch, fast requests suffer head-of-line delay. Modern large language model serving engines balance throughput and latency carefully.",
+      "prompt_len": 32,
+      "max_new_tokens": 121,
+      "is_long": true
+    },
+    {
+      "request_id": "bench-24",
+      "prompt": "Modern large language model serving engines balance throughput and latency carefully.",
+      "prompt_len": 12,
+      "max_new_tokens": 15,
+      "is_long": false
+    },
+    {
+      "request_id": "bench-25",
+      "prompt": "Virtual memory paging decouples logical token addresses from contiguous physical RAM. Continuous batching schedules requests at every decode iteration to eliminate stalls",
+      "prompt_len": 27,
+      "max_new_tokens": 90,
+      "is_long": true
+    },
+    {
+      "request_id": "bench-26",
+      "prompt": "Continuous batching schedules requests at every decode iteration to eliminate stalls. In distributed systems engineering, tail latency often matters more",
+      "prompt_len": 24,
+      "max_new_tokens": 17,
+      "is_long": false
+    },
+    {
+      "request_id": "bench-27",
+      "prompt": "In distributed systems engineering, tail latency often matters more than mean latency. PyTorch executes transformer attention across layers using cached key and value tensors. A",
+      "prompt_len": 31,
+      "max_new_tokens": 11,
+      "is_long": false
+    },
+    {
+      "request_id": "bench-28",
+      "prompt": "PyTorch executes transformer attention across layers using cached key and value tensors. A",
+      "prompt_len": 17,
+      "max_new_tokens": 131,
+      "is_long": true
+    },
+    {
+      "request_id": "bench-29",
+      "prompt": "A well-designed benchmark isolates memory fragmentation from scheduling overhead. Operating systems reclaim freed page frames immediately",
+      "prompt_len": 20,
+      "max_new_tokens": 12,
+      "is_long": false
+    },
+    {
+      "request_id": "bench-30",
+      "prompt": "Operating systems reclaim freed page frames immediately for newly arriving processes. When short and",
+      "prompt_len": 16,
+      "max_new_tokens": 116,
+      "is_long": true
+    },
+    {
+      "request_id": "bench-31",
+      "prompt": "When short and long queries share a static batch, fast requests suffer head-of-line delay. Modern large language model serving engines balance throughput and latency carefully. Virtual memory paging decou",
+      "prompt_len": 38,
+      "max_new_tokens": 93,
+      "is_long": true
+    }
+  ]
+}
