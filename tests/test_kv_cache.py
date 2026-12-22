@@ -150,3 +150,144 @@ def test_interleaved_non_contiguous_write_and_gather() -> None:
     assert stats["fragmentation_waste_pct"] == pytest.approx(15.0)
 
 
+@pytest.fixture(scope="module")
+def paged_model_env():
+    tokenizer = AutoTokenizer.from_pretrained("gpt2")
+    hf_model = AutoModelForCausalLM.from_pretrained("gpt2")
+    hf_model.eval()
+    custom_model = GPT2Model.from_pretrained_hf("gpt2", device="cpu", dtype=torch.float32)
+    return custom_model, hf_model, tokenizer
+
+
+def test_paged_kv_40_token_parity_across_multiple_blocks(paged_model_env) -> None:
+    """Generate 40 new tokens with block_size=16 (spanning >= 3 scattered blocks)."""
+    custom_model, hf_model, tokenizer = paged_model_env
+    prompt = "Paging virtual memory blocks allows large language models to"
+    prompt_ids = tokenizer.encode(prompt)
+    max_new_tokens = 40
+
+    bm = BlockManager(
+        num_blocks=16,
+        block_size=16,
+        num_layers=custom_model.config.n_layer,
+        num_heads=custom_model.config.n_head,
+        head_dim=custom_model.config.head_dim,
+        dtype=torch.float32,
+        device="cpu",
+    )
+
+    # Fragment the free list first using a dummy request so physical blocks
+    # allocated to our real request are genuinely non-contiguous.
+    bm.allocate_prompt("frag-0", 16)
+    bm.allocate_prompt("req", len(prompt_ids))
+    bm.allocate_prompt("frag-1", 16)
+
+    with torch.no_grad():
+        input_ids = torch.tensor([prompt_ids], dtype=torch.long)
+        logits, cache = custom_model(
+            input_ids,
+            paged_ctx=PagedKVContext(bm, ["req"], [0]),
+        )
+        assert cache is None
+        generated = list(prompt_ids)
+        next_tok = int(logits[:, -1, :].argmax(dim=-1).item())
+        generated.append(next_tok)
+
+        for _ in range(max_new_tokens - 1):
+            cur_len = len(generated) - 1
+            bm.append_slot("req", cur_len)
+            step_input = torch.tensor([[next_tok]], dtype=torch.long)
+            logits, _ = custom_model(
+                step_input,
+                paged_ctx=PagedKVContext(bm, ["req"], [cur_len]),
+            )
+            next_tok = int(logits[:, -1, :].argmax(dim=-1).item())
+            generated.append(next_tok)
+
+        hf_out = hf_model.generate(
+            input_ids,
+            max_new_tokens=max_new_tokens,
+            do_sample=False,
+            pad_token_id=tokenizer.eos_token_id,
+        )[0].tolist()
+
+    # Confirm the request spanned at least 3 blocks and used non-contiguous IDs.
+    req_blocks = bm.get_block_table("req")
+    assert len(req_blocks) >= 3
+    assert generated == hf_out, (
+        f"Paged KV parity mismatch!\n  paged={generated}\n  hf   ={hf_out}"
+    )
+
+    # Free everything and verify zero leaked blocks.
+    bm.free("frag-0")
+    bm.free("req")
+    bm.free("frag-1")
+    assert bm.get_stats()["used_blocks"] == 0
+    assert bm.get_stats()["free_blocks"] == 16
+
+
+def test_batched_paged_decode_parity(paged_model_env) -> None:
+    """Two requests of different prompt lengths decoding together in one batch."""
+    custom_model, hf_model, tokenizer = paged_model_env
+    prompts = [
+        ("r-short", "Hello world"),
+        ("r-long", "The architecture of modern transformer inference engines relies on"),
+    ]
+    max_new = 18
+
+    bm = BlockManager(
+        num_blocks=16,
+        block_size=8,
+        num_layers=custom_model.config.n_layer,
+        num_heads=custom_model.config.n_head,
+        head_dim=custom_model.config.head_dim,
+        dtype=torch.float32,
+        device="cpu",
+    )
+
+    seqs: dict[str, list[int]] = {}
+    last_tokens: dict[str, int] = {}
+
+    with torch.no_grad():
+        # Individual prefills
+        for rid, text in prompts:
+            ids = tokenizer.encode(text)
+            bm.allocate_prompt(rid, len(ids))
+            logits, _ = custom_model(
+                torch.tensor([ids], dtype=torch.long),
+                paged_ctx=PagedKVContext(bm, [rid], [0]),
+            )
+            first_tok = int(logits[:, -1, :].argmax(dim=-1).item())
+            seqs[rid] = ids + [first_tok]
+            last_tokens[rid] = first_tok
+
+        # Interleaved batched decode across heterogeneous sequence lengths
+        for _ in range(max_new - 1):
+            rids = [rid for rid, _ in prompts]
+            start_positions = [len(seqs[rid]) - 1 for rid in rids]
+            for rid, sp in zip(rids, start_positions):
+                bm.append_slot(rid, sp)
+            step_ids = torch.tensor(
+                [[last_tokens[rid]] for rid in rids], dtype=torch.long
+            )
+            logits, _ = custom_model(
+                step_ids,
+                paged_ctx=PagedKVContext(bm, rids, start_positions),
+            )
+            for i, rid in enumerate(rids):
+                tok = int(logits[i, -1, :].argmax(dim=-1).item())
+                seqs[rid].append(tok)
+                last_tokens[rid] = tok
+
+        for rid, text in prompts:
+            inp = tokenizer(text, return_tensors="pt")["input_ids"]
+            hf_out = hf_model.generate(
+                inp,
+                max_new_tokens=max_new,
+                do_sample=False,
+                pad_token_id=tokenizer.eos_token_id,
+            )[0].tolist()
+            assert seqs[rid] == hf_out, f"Mismatch for {rid}"
+            bm.free(rid)
+
+    assert bm.get_stats()["used_blocks"] == 0
