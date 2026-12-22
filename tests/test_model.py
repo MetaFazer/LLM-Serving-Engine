@@ -103,3 +103,65 @@ def test_weight_tying_and_param_count(models_and_tokenizer) -> None:
     assert custom_params == hf_params == 124_439_808
 
 
+@pytest.mark.parametrize("prompt", PROMPTS)
+def test_forward_logits_parity_no_cache(models_and_tokenizer, prompt: str) -> None:
+    custom_model, _, hf_eager, tokenizer = models_and_tokenizer
+    input_ids = tokenizer(prompt, return_tensors="pt")["input_ids"]
+
+    with torch.no_grad():
+        custom_logits, cache = custom_model(input_ids, use_cache=False)
+        hf_logits = hf_eager(input_ids, use_cache=False).logits
+
+    assert cache is None
+    max_diff = (custom_logits - hf_logits).abs().max().item()
+    assert torch.allclose(custom_logits, hf_logits, atol=LOGIT_ATOL), (
+        f"Max logit diff {max_diff:.2e} exceeds atol={LOGIT_ATOL}"
+    )
+
+
+@pytest.mark.parametrize("prompt", PROMPTS)
+def test_forward_logits_parity_with_kv_cache(models_and_tokenizer, prompt: str) -> None:
+    custom_model, _, hf_eager, tokenizer = models_and_tokenizer
+    input_ids = tokenizer(prompt, return_tensors="pt")["input_ids"]
+
+    with torch.no_grad():
+        # Prefill comparison
+        custom_logits, past_kv = custom_model(input_ids, use_cache=True)
+        hf_out = hf_eager(input_ids, use_cache=True)
+        assert past_kv is not None
+        assert torch.allclose(custom_logits, hf_out.logits, atol=LOGIT_ATOL)
+
+        # Decode 5 incremental tokens and compare logits at every step
+        next_token = custom_logits[:, -1, :].argmax(dim=-1, keepdim=True)
+        hf_past = hf_out.past_key_values
+        for step in range(5):
+            past_len = past_kv[0][0].size(2)
+            position_ids = torch.tensor([[past_len]], dtype=torch.long)
+            attention_mask = torch.ones((1, past_len + 1), dtype=torch.long)
+
+            custom_logits, past_kv = custom_model(
+                next_token,
+                past_kv=past_kv,
+                position_ids=position_ids,
+                attention_mask=attention_mask,
+                use_cache=True,
+            )
+            hf_step = hf_eager(
+                next_token,
+                past_key_values=hf_past,
+                use_cache=True,
+            )
+            hf_past = hf_step.past_key_values
+
+            max_diff = (custom_logits - hf_step.logits).abs().max().item()
+            assert torch.allclose(
+                custom_logits,
+                hf_step.logits,
+                atol=DECODE_LOGIT_ATOL,
+            ), (
+                f"Step {step} max logit diff {max_diff:.2e} exceeds "
+                f"atol={DECODE_LOGIT_ATOL}"
+            )
+            next_token = custom_logits[:, -1, :].argmax(dim=-1, keepdim=True)
+
+
