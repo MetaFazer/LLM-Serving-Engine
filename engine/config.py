@@ -40,3 +40,35 @@ class GPT2Config:
         return 4 * self.n_embd
 
 
+@dataclass(frozen=True)
+class EngineConfig:
+    """Runtime configuration for the paged KV cache and continuous scheduler."""
+
+    block_size: int = 16
+    num_blocks: int = 256
+    max_running_requests: int = 16
+    max_seq_len: int = 256
+    device: str = "cpu"
+    dtype: str = "float32"
+    model_name: str = "gpt2"
+    model_config: GPT2Config = field(default_factory=GPT2Config)
+
+    def __post_init__(self) -> None:
+        if self.block_size <= 0:
+            raise ValueError(f"block_size must be positive, got {self.block_size}.")
+        if self.num_blocks <= 0:
+            raise ValueError(f"num_blocks must be positive, got {self.num_blocks}.")
+        if self.max_running_requests <= 0:
+            raise ValueError(
+                f"max_running_requests must be positive, got {self.max_running_requests}."
+            )
+        if self.max_seq_len <= 0 or self.max_seq_len > self.model_config.max_position_embeddings:
+            raise ValueError(
+                f"max_seq_len ({self.max_seq_len}) must be in "
+                f"[1, {self.model_config.max_position_embeddings}]."
+            )
+
+    @property
+    def total_kv_token_capacity(self) -> int:
+        """Total number of token slots across all physical KV cache blocks."""
+        return self.block_size * self.num_blocks
