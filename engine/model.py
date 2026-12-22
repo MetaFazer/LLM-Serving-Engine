@@ -377,3 +377,86 @@ class GPT2Model(nn.Module):
         logits = self.lm_head(hidden_states)
         return logits, present_kv
 
+    @classmethod
+    def from_pretrained_hf(
+        cls,
+        model_name: str = "gpt2",
+        device: str = "cpu",
+        dtype: torch.dtype = torch.float32,
+    ) -> "GPT2Model":
+        """Load official Hugging Face GPT-2 weights into this custom model.
+
+        Properly transposes Hugging Face's ``Conv1D`` weight matrices
+        (``c_attn``, ``c_proj``, ``c_fc``) to match ``nn.Linear`` layout and
+        preserves weight tying between ``wte`` and ``lm_head``.
+        """
+        from transformers import AutoModelForCausalLM
+
+        hf_model = AutoModelForCausalLM.from_pretrained(model_name)
+        hf_cfg = hf_model.config
+
+        config = GPT2Config(
+            vocab_size=hf_cfg.vocab_size,
+            max_position_embeddings=hf_cfg.n_positions,
+            n_layer=hf_cfg.n_layer,
+            n_head=hf_cfg.n_head,
+            n_embd=hf_cfg.n_embd,
+            layer_norm_eps=hf_cfg.layer_norm_epsilon,
+            activation=getattr(hf_cfg, "activation_function", "gelu_new"),
+            eos_token_id=hf_cfg.eos_token_id,
+            pad_token_id=hf_cfg.eos_token_id,
+        )
+
+        model = cls(config)
+        hf_sd = hf_model.state_dict()
+
+        # Layers stored as Conv1D in Hugging Face (in_features, out_features)
+        # must be transposed for nn.Linear (out_features, in_features).
+        transposed_suffixes = (
+            "attn.c_attn.weight",
+            "attn.c_proj.weight",
+            "mlp.c_fc.weight",
+            "mlp.c_proj.weight",
+        )
+
+        with torch.no_grad():
+            model.wte.weight.copy_(hf_sd["transformer.wte.weight"])
+            model.wpe.weight.copy_(hf_sd["transformer.wpe.weight"])
+            model.ln_f.weight.copy_(hf_sd["transformer.ln_f.weight"])
+            model.ln_f.bias.copy_(hf_sd["transformer.ln_f.bias"])
+
+            for i in range(config.n_layer):
+                hf_prefix = f"transformer.h.{i}"
+                dst = model.blocks[i]
+
+                dst.ln_1.weight.copy_(hf_sd[f"{hf_prefix}.ln_1.weight"])
+                dst.ln_1.bias.copy_(hf_sd[f"{hf_prefix}.ln_1.bias"])
+                dst.ln_2.weight.copy_(hf_sd[f"{hf_prefix}.ln_2.weight"])
+                dst.ln_2.bias.copy_(hf_sd[f"{hf_prefix}.ln_2.bias"])
+
+                mapping = [
+                    (dst.attn.c_attn.weight, f"{hf_prefix}.attn.c_attn.weight"),
+                    (dst.attn.c_attn.bias, f"{hf_prefix}.attn.c_attn.bias"),
+                    (dst.attn.c_proj.weight, f"{hf_prefix}.attn.c_proj.weight"),
+                    (dst.attn.c_proj.bias, f"{hf_prefix}.attn.c_proj.bias"),
+                    (dst.mlp.c_fc.weight, f"{hf_prefix}.mlp.c_fc.weight"),
+                    (dst.mlp.c_fc.bias, f"{hf_prefix}.mlp.c_fc.bias"),
+                    (dst.mlp.c_proj.weight, f"{hf_prefix}.mlp.c_proj.weight"),
+                    (dst.mlp.c_proj.bias, f"{hf_prefix}.mlp.c_proj.bias"),
+                ]
+                for param, hf_key in mapping:
+                    src = hf_sd[hf_key]
+                    if hf_key.endswith(transposed_suffixes):
+                        src = src.t()
+                    if param.shape != src.shape:
+                        raise ValueError(
+                            f"Shape mismatch for {hf_key}: expected {param.shape}, "
+                            f"got {src.shape}."
+                        )
+                    param.copy_(src)
+
+        # Ensure input/output embeddings remain tied.
+        model.lm_head.weight = model.wte.weight
+        model.to(device=device, dtype=dtype)
+        model.eval()
+        return model
