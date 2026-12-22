@@ -301,3 +301,258 @@ def _annotate_bars(ax, bars, fmt: str = "{:.2f}") -> None:
         )
 
 
+def generate_charts(
+    static_m: dict[str, object],
+    paged_m: dict[str, object],
+    out_dir: Path,
+) -> None:
+    """Create throughput/latency and KV memory waste comparison PNG charts."""
+    out_dir.mkdir(parents=True, exist_ok=True)
+    labels = ["Static +\nContiguous KV", "Continuous +\nPaged KV"]
+    colors = ["#7B8794", "#2563EB"]
+
+    # --- Chart 1: Throughput & Latency ---
+    fig, axes = plt.subplots(1, 3, figsize=(13.5, 4.6))
+    fig.suptitle(
+        f"Static vs. Continuous Batching — GPT-2 Small CPU ({NUM_REQUESTS} Skewed Requests)",
+        fontsize=13,
+        fontweight="bold",
+        y=1.02,
+    )
+
+    # Panel 1: Throughput
+    tp_vals = [float(static_m["throughput_tok_s"]), float(paged_m["throughput_tok_s"])]
+    bars = axes[0].bar(labels, tp_vals, color=colors, width=0.58)
+    _annotate_bars(axes[0], bars, "{:.1f}")
+    speedup = tp_vals[1] / tp_vals[0]
+    axes[0].set_title(f"Total Throughput ({speedup:.2f}x)", fontweight="bold")
+    axes[0].set_ylabel("Tokens / sec (higher is better)")
+    axes[0].grid(axis="y", linestyle="--", alpha=0.4)
+    axes[0].set_axisbelow(True)
+    axes[0].set_ylim(0, max(tp_vals) * 1.22)
+
+    # Panel 2: Mean & p95 End-to-End Latency
+    x = [0, 1]
+    width = 0.34
+    mean_lat = [float(static_m["mean_latency_s"]), float(paged_m["mean_latency_s"])]
+    p95_lat = [float(static_m["p95_latency_s"]), float(paged_m["p95_latency_s"])]
+    b1 = axes[1].bar([v - width / 2 for v in x], mean_lat, width, label="Mean", color="#2563EB")
+    b2 = axes[1].bar([v + width / 2 for v in x], p95_lat, width, label="p95", color="#F59E0B")
+    _annotate_bars(axes[1], b1, "{:.1f}s")
+    _annotate_bars(axes[1], b2, "{:.1f}s")
+    axes[1].set_xticks(x)
+    axes[1].set_xticklabels(labels)
+    axes[1].set_title("End-to-End Latency", fontweight="bold")
+    axes[1].set_ylabel("Seconds (lower is better)")
+    axes[1].legend(frameon=False)
+    axes[1].grid(axis="y", linestyle="--", alpha=0.4)
+    axes[1].set_axisbelow(True)
+    axes[1].set_ylim(0, max(p95_lat) * 1.22)
+
+    # Panel 3: Mean TTFT
+    ttft_vals = [float(static_m["mean_ttft_s"]), float(paged_m["mean_ttft_s"])]
+    bars = axes[2].bar(labels, ttft_vals, color=colors, width=0.58)
+    _annotate_bars(axes[2], bars, "{:.2f}s")
+    axes[2].set_title("Mean Time to First Token (TTFT)", fontweight="bold")
+    axes[2].set_ylabel("Seconds (lower is better)")
+    axes[2].grid(axis="y", linestyle="--", alpha=0.4)
+    axes[2].set_axisbelow(True)
+    axes[2].set_ylim(0, max(ttft_vals) * 1.22)
+
+    fig.tight_layout()
+    fig.savefig(out_dir / "throughput_latency.png", dpi=160, bbox_inches="tight")
+    plt.close(fig)
+
+    # --- Chart 2: KV Memory Reserved vs Used & Waste % ---
+    fig, axes = plt.subplots(1, 2, figsize=(10.5, 4.5))
+    fig.suptitle(
+        f"KV Cache Memory Efficiency — Contiguous vs. Paged (block_size={BLOCK_SIZE})",
+        fontsize=13,
+        fontweight="bold",
+        y=1.02,
+    )
+
+    x = [0, 1]
+    width = 0.34
+    reserved_mb = [
+        float(static_m["peak_kv_reserved_mb"]),
+        float(paged_m["peak_kv_reserved_mb"]),
+    ]
+    used_mb = [
+        float(static_m["peak_kv_used_mb"]),
+        float(paged_m["peak_kv_used_mb"]),
+    ]
+    b1 = axes[0].bar(
+        [v - width / 2 for v in x], reserved_mb, width, label="Peak Reserved", color="#DC2626"
+    )
+    b2 = axes[0].bar(
+        [v + width / 2 for v in x], used_mb, width, label="Peak Used", color="#16A34A"
+    )
+    _annotate_bars(axes[0], b1, "{:.1f}")
+    _annotate_bars(axes[0], b2, "{:.1f}")
+    axes[0].set_xticks(x)
+    axes[0].set_xticklabels(labels)
+    axes[0].set_title("Peak KV Memory (MB)", fontweight="bold")
+    axes[0].set_ylabel("MB")
+    axes[0].legend(frameon=False)
+    axes[0].grid(axis="y", linestyle="--", alpha=0.4)
+    axes[0].set_axisbelow(True)
+    axes[0].set_ylim(0, max(reserved_mb) * 1.22)
+
+    waste_vals = [float(static_m["kv_waste_pct"]), float(paged_m["kv_waste_pct"])]
+    bars = axes[1].bar(labels, waste_vals, color=["#DC2626", "#16A34A"], width=0.58)
+    _annotate_bars(axes[1], bars, "{:.1f}%")
+    reduction = waste_vals[0] - waste_vals[1]
+    axes[1].set_title(f"KV Memory Wasted (-{reduction:.1f} pp)", fontweight="bold")
+    axes[1].set_ylabel("Waste % (lower is better)")
+    axes[1].grid(axis="y", linestyle="--", alpha=0.4)
+    axes[1].set_axisbelow(True)
+    axes[1].set_ylim(0, max(waste_vals) * 1.25)
+
+    fig.tight_layout()
+    fig.savefig(out_dir / "memory_waste.png", dpi=160, bbox_inches="tight")
+    plt.close(fig)
+
+
+def print_comparison_table(
+    static_m: dict[str, object],
+    paged_m: dict[str, object],
+) -> None:
+    """Print a crisp side-by-side summary table."""
+    speedup = float(paged_m["throughput_tok_s"]) / float(static_m["throughput_tok_s"])
+    waste_reduction_pp = float(static_m["kv_waste_pct"]) - float(paged_m["kv_waste_pct"])
+    waste_rel_reduction = 100.0 * waste_reduction_pp / float(static_m["kv_waste_pct"])
+
+    rows = [
+        (
+            "Total Time (s)",
+            f"{static_m['total_time_s']:.2f}",
+            f"{paged_m['total_time_s']:.2f}",
+            f"{static_m['total_time_s'] / paged_m['total_time_s']:.2f}x faster",
+        ),
+        (
+            "Total Throughput (tok/s)",
+            f"{static_m['throughput_tok_s']:.2f}",
+            f"{paged_m['throughput_tok_s']:.2f}",
+            f"{speedup:.2f}x",
+        ),
+        (
+            "Mean Latency (s)",
+            f"{static_m['mean_latency_s']:.2f}",
+            f"{paged_m['mean_latency_s']:.2f}",
+            f"{(paged_m['mean_latency_s'] / static_m['mean_latency_s'] - 1) * 100:+.1f}%",
+        ),
+        (
+            "p95 Latency (s)",
+            f"{static_m['p95_latency_s']:.2f}",
+            f"{paged_m['p95_latency_s']:.2f}",
+            f"{(paged_m['p95_latency_s'] / static_m['p95_latency_s'] - 1) * 100:+.1f}%",
+        ),
+        (
+            "Mean TTFT (s)",
+            f"{static_m['mean_ttft_s']:.2f}",
+            f"{paged_m['mean_ttft_s']:.2f}",
+            f"{(paged_m['mean_ttft_s'] / static_m['mean_ttft_s'] - 1) * 100:+.1f}%",
+        ),
+        (
+            "Peak KV Reserved (MB)",
+            f"{static_m['peak_kv_reserved_mb']:.2f}",
+            f"{paged_m['peak_kv_reserved_mb']:.2f}",
+            f"-{(1 - paged_m['peak_kv_reserved_mb'] / static_m['peak_kv_reserved_mb']) * 100:.1f}%",
+        ),
+        (
+            "Peak KV Used (MB)",
+            f"{static_m['peak_kv_used_mb']:.2f}",
+            f"{paged_m['peak_kv_used_mb']:.2f}",
+            "actual active",
+        ),
+        (
+            "KV Memory Wasted (%)",
+            f"{static_m['kv_waste_pct']:.1f}%",
+            f"{paged_m['kv_waste_pct']:.1f}%",
+            f"-{waste_reduction_pp:.1f} pp ({waste_rel_reduction:.1f}% less)",
+        ),
+        (
+            "Wasted Decode Steps",
+            f"{static_m['total_wasted_decode_steps']}",
+            f"{paged_m['total_wasted_decode_steps']}",
+            "eliminated",
+        ),
+    ]
+
+    print("\n" + "=" * 86)
+    print(f"{'Metric':<28} | {'Static + Contig':>16} | {'Cont. + Paged':>15} | {'Delta':>18}")
+    print("-" * 86)
+    for metric, s_val, p_val, delta in rows:
+        print(f"{metric:<28} | {s_val:>16} | {p_val:>15} | {delta:>18}")
+    print("=" * 86)
+
+
+def main() -> None:
+    print("=== Phase 6: Synthetic Workload Benchmarks ===")
+    print(
+        f"Config: requests={NUM_REQUESTS}, batch/max_running={BATCH_SIZE}, "
+        f"max_seq_len={MAX_SEQ_LEN}, block_size={BLOCK_SIZE}, "
+        f"num_blocks={NUM_BLOCKS}, seed={SEED}, device=cpu"
+    )
+
+    tokenizer = AutoTokenizer.from_pretrained("gpt2")
+    model = GPT2Model.from_pretrained_hf("gpt2", device="cpu", dtype=torch.float32)
+
+    workload = build_synthetic_workload(tokenizer)
+    n_long = sum(1 for item in workload if item.is_long)
+    n_short = len(workload) - n_long
+    avg_prompt = sum(item.prompt_len for item in workload) / len(workload)
+    avg_out = sum(item.max_new_tokens for item in workload) / len(workload)
+    print(
+        f"Workload: {n_short} short + {n_long} long | "
+        f"avg_prompt={avg_prompt:.1f} tok | avg_max_new={avg_out:.1f} tok"
+    )
+
+    static_metrics = run_static_baseline(model, tokenizer, workload)
+    paged_metrics = run_continuous_paged(model, tokenizer, workload)
+
+    print_comparison_table(static_metrics, paged_metrics)
+
+    RESULTS_DIR.mkdir(parents=True, exist_ok=True)
+    speedup = float(paged_metrics["throughput_tok_s"]) / float(static_metrics["throughput_tok_s"])
+    waste_reduction_pp = float(static_metrics["kv_waste_pct"]) - float(paged_metrics["kv_waste_pct"])
+    waste_rel_reduction_pct = 100.0 * waste_reduction_pp / float(static_metrics["kv_waste_pct"])
+
+    payload = {
+        "config": {
+            "seed": SEED,
+            "num_requests": NUM_REQUESTS,
+            "batch_size": BATCH_SIZE,
+            "max_seq_len": MAX_SEQ_LEN,
+            "block_size": BLOCK_SIZE,
+            "num_blocks": NUM_BLOCKS,
+            "device": "cpu",
+            "dtype": "float32",
+            "model": "gpt2",
+            "short_requests": n_short,
+            "long_requests": n_long,
+            "avg_prompt_tokens": avg_prompt,
+            "avg_max_new_tokens": avg_out,
+        },
+        "static_contiguous": static_metrics,
+        "continuous_paged": paged_metrics,
+        "comparison": {
+            "throughput_speedup_x": speedup,
+            "kv_waste_reduction_pp": waste_reduction_pp,
+            "kv_waste_relative_reduction_pct": waste_rel_reduction_pct,
+        },
+        "workload_summary": [asdict(item) for item in workload],
+    }
+
+    metrics_path = RESULTS_DIR / "metrics.json"
+    metrics_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+    generate_charts(static_metrics, paged_metrics, RESULTS_DIR)
+
+    print(f"\nSaved metrics : {metrics_path}")
+    print(f"Saved charts  : {RESULTS_DIR / 'throughput_latency.png'}")
+    print(f"                {RESULTS_DIR / 'memory_waste.png'}")
+
+
+if __name__ == "__main__":
+    main()
